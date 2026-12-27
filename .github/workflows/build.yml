@@ -1,67 +1,112 @@
 name: Build
 
 on:
+  workflow_dispatch:
+    inputs:
+      kernel_release:
+        description: Version string the kernel reports (uname -r on the stock kernel)
+        required: true
+        default: 6.1.162-android14-11-g2ec90535fa34-ab15810641
+      build_timestamp:
+        description: Build date the kernel reports (end of uname -v on the stock kernel)
+        required: true
+        default: Wed Jul  8 11:53:29 UTC 2026
   push:
     branches:
-      - staging
       - 86hm
+      - claude/pixel6-ksun-susfs-nomount-3455vu
+
+permissions:
+  contents: read
+
+env:
+  # inputs are empty on push, so the defaults are repeated here
+  KERNEL_RELEASE: ${{ inputs.kernel_release || '6.1.162-android14-11-g2ec90535fa34-ab15810641' }}
+  KBUILD_BUILD_TIMESTAMP: ${{ inputs.build_timestamp || 'Wed Jul  8 11:53:29 UTC 2026' }}
+  KBUILD_BUILD_USER: build-user
+  KBUILD_BUILD_HOST: build-host
+  KBUILD_BUILD_VERSION: 1
+  LLVM_VERSION: 23.1.4
+  LLVM_SHA256: d8e983d3f4c25052319c6afb897a0d1b6e628198a30cfad148263891c1fed7b5
+  # github.com/Reinazhard/AnyKernel3 (branch and packaging that release 6 used)
+  AK3_COMMIT: f6162979d5c4a5a24085acf9ec15baf4b196a607
+  # github.com/Reinazhard/scripts, utility/mkdtimg
+  SCRIPTS_COMMIT: e65f640122f94aa88b80b3cf012a1b1838b024e6
+  MKDTIMG_SHA256: 8051144bdffe260051b4ea3d11ce278627e6cb0e782ff42b2b32f339762f9a44
+  ZIP_NAME: haru86hm-rel6-ksun-susfs-nomount.zip
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    container: debian:bookworm
-    environment: TELEGRAM_TOKEN
-
-    env:
-      CI: "1"
-      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-      TELEGRAM_CHAT_ID: "-1001493260868"
-      CHATID: "-1001493260868"
-
+    runs-on: ubuntu-24.04
     steps:
-      - name: Set branch variables (staging)
-        if: github.ref == 'refs/heads/staging'
-        run: |
-          echo "RELEASE=0" >> "$GITHUB_ENV"
-          echo "TELEGRAM_CHAT_ID=-1001493260868" >> "$GITHUB_ENV"
-          echo "CHATID=-1001493260868" >> "$GITHUB_ENV"
-
-      - name: Set branch variables (86hm)
-        if: github.ref == 'refs/heads/86hm'
-        run: |
-          echo "RELEASE=1" >> "$GITHUB_ENV"
-          echo "TELEGRAM_CHAT_ID=-1001403511595" >> "$GITHUB_ENV"
-          echo "CHATID=-1001403511595" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            git make curl unzip zip xz-utils zstd default-jre \
-            build-essential flex bison bc python3 rsync cpio ca-certificates \
-            libssl-dev libelf-dev zlib1g-dev perl pahole dwarves lz4
-          rm -rf /var/lib/apt/lists/*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison cpio dwarves flex libelf-dev libssl-dev lz4 rsync
 
-      - name: Configure git
+      - name: Fetch pinned tools
         run: |
-          git config --global url."https://github.com/".insteadOf "git@github.com:"
-          git config --global --add safe.directory '*'
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o llvm.tar.xz \
+            "https://www.kernel.org/pub/tools/llvm/files/llvm-$LLVM_VERSION-x86_64.tar.xz"
+          curl -fsSL --retry 3 -o mkdtimg \
+            "https://raw.githubusercontent.com/Reinazhard/scripts/$SCRIPTS_COMMIT/utility/mkdtimg"
+          sha256sum -c <<EOF
+          $LLVM_SHA256  llvm.tar.xz
+          $MKDTIMG_SHA256  mkdtimg
+          EOF
+          mkdir llvm
+          tar -xJf llvm.tar.xz --strip-components=1 -C llvm
+          rm llvm.tar.xz
+          chmod +x mkdtimg
+          git clone -q https://github.com/Reinazhard/AnyKernel3 ak3
+          git -C ak3 checkout -q "$AK3_COMMIT"
 
-      - name: Clone repository
+      - name: Build kernel
         run: |
-          REF="${GITHUB_REF_NAME}"
-          git clone --depth 1 --branch "${REF}" \
-            "https://github.com/${GITHUB_REPOSITORY}.git" \
-            "$GITHUB_WORKSPACE"
+          kmake() {
+            make -j"$(nproc)" O=out ARCH=arm64 LLVM="$RUNNER_TEMP/llvm/bin/" LLVM_IAS=1 \
+              KERNELRELEASE="$KERNEL_RELEASE" "$@"
+          }
+          kmake raviole_defconfig
+          kmake
 
-      - name: Download build script
-        working-directory: ${{ github.workspace }}
-        run: curl -fsSLO https://raw.githubusercontent.com/Reinazhard/scripts/refs/heads/main/raviole/build.sh
+      - name: Check kernel
+        run: |
+          got=$(strings out/arch/arm64/boot/Image | grep -m1 '^Linux version [0-9]')
+          echo "$got"
+          [[ $got == "Linux version $KERNEL_RELEASE (build-user@build-host) "*" #1 SMP PREEMPT $KBUILD_BUILD_TIMESTAMP" ]]
+          for opt in INTEGRATE_MODULES CFI_CLANG SHADOW_CALL_STACK LTO_CLANG_THIN \
+                     SCHED_CASS ANDROID_SIMPLE_LMK KSU KSU_SUSFS NOMOUNT; do
+            grep -x "CONFIG_$opt=y" out/.config
+          done
+          if grep -x CONFIG_MODULES=y out/.config; then exit 1; fi
 
-      - name: Build (KSU=0)
-        working-directory: ${{ github.workspace }}
-        run: KSU=0 bash build.sh
+      - name: Package
+        run: |
+          dts=out/google-devices/raviole/dts
+          cp out/arch/arm64/boot/Image.lz4 "$RUNNER_TEMP/ak3/"
+          cat "$dts/gs101/gs101-a0.dtb" "$dts/gs101/gs101-b0.dtb" > "$RUNNER_TEMP/ak3/dtb"
+          # shellcheck disable=SC2046
+          "$RUNNER_TEMP/mkdtimg" create "$RUNNER_TEMP/ak3/dtbo.img" \
+            --page_size=4096 --id=/:board_id --rev=/:board_rev \
+            $(find out -name 'gs*.dtbo' | sort)
+          cd "$RUNNER_TEMP/ak3"
+          # fixed dates and file order, so the same inputs give the same SHA-256
+          find . -type f -not -path './.git*' -not -name README.md \
+            -exec touch -d "$KBUILD_BUILD_TIMESTAMP" {} + -print |
+            LC_ALL=C sort | TZ=UTC zip -X -9 -q "$GITHUB_WORKSPACE/$ZIP_NAME" -@
+          cd "$GITHUB_WORKSPACE"
+          unzip -lv "$ZIP_NAME"
+          sha256sum "$ZIP_NAME" | tee "$ZIP_NAME.sha256" "$GITHUB_STEP_SUMMARY"
 
-      - name: Build (KSU=1)
-        working-directory: ${{ github.workspace }}
-        run: KSU=1 bash build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: haru86hm-rel6-ksun-susfs-nomount
+          path: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256
+          if-no-files-found: error
