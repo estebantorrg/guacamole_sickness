@@ -103,10 +103,15 @@ jobs:
           unzip -lv "$ZIP_NAME"
           sha256sum "$ZIP_NAME" | tee "$ZIP_NAME.sha256" "$GITHUB_STEP_SUMMARY"
 
+      # archive: false keeps GitHub from wrapping the zip in a second zip; it takes one file per step
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: haru86hm-rel6-ksun-susfs-nomount
-          path: |
-            ${{ env.ZIP_NAME }}
-            ${{ env.ZIP_NAME }}.sha256
+          path: ${{ env.ZIP_NAME }}
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.ZIP_NAME }}.sha256
+          archive: false
           if-no-files-found: error
